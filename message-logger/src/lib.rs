@@ -1,3 +1,14 @@
+//! Message Logger: keeps deleted messages, edit history and ghost pings.
+//! See README.md for credits.
+//!
+//! Credits:
+//! - Deleted and edited message logging, and the settings it uses, come from
+//!   Vencord's MessageLogger and Equicord's MessageLogger, by Vencord and
+//!   Equicord contributors. Both are GPL-3.0.
+//! - Ghost-ping detection, where a deleted message that pinged you is kept past
+//!   the author, channel and server ignore lists, follows Equicord's
+//!   MessageLoggerEnhanced, by Aria and keircn (GPL-3.0).
+
 /// Plain text for hosts that cannot draw Discord markup themselves.
 mod markup;
 
@@ -211,6 +222,10 @@ struct Entry {
    #[json(default)]
    bot:         Option<bool>,
    message:     Option<String>,
+   /// Whether the message pinged you, so a delete keeps it past the author,
+   /// channel and server lists. A ghost ping.
+   #[json(default)]
+   pinged:      bool,
 }
 
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
@@ -226,6 +241,8 @@ struct SavedRow {
    #[json(default)]
    bot:         Option<bool>,
    message:     Option<String>,
+   #[json(default)]
+   pinged:      bool,
 }
 
 thread_local! {
@@ -349,10 +366,36 @@ fn excluded(
    guild: Option<u64>,
    bot: Option<bool>,
 ) -> bool {
-   (options.ignore_bots && bot == Some(true))
-      || excluded_id(&options.ignore_users, author)
+   bot_excluded(options, bot) || lists_excluded(options, author, channel, guild)
+}
+
+fn bot_excluded(options: &Options, bot: Option<bool>) -> bool {
+   options.ignore_bots && bot == Some(true)
+}
+
+fn lists_excluded(
+   options: &Options,
+   author: Option<u64>,
+   channel: Option<u64>,
+   guild: Option<u64>,
+) -> bool {
+   excluded_id(&options.ignore_users, author)
       || excluded_id(&options.ignore_channels, channel)
       || excluded_id(&options.ignore_guilds, guild)
+}
+
+/// Whether the ignore settings hide a deleted message. A ghost ping passes the
+/// author, channel and server lists, as in Equicord's MessageLogger, but bots
+/// are still ignored.
+fn excluded_deleted(
+   options: &Options,
+   author: Option<u64>,
+   channel: Option<u64>,
+   guild: Option<u64>,
+   bot: Option<bool>,
+   pinged: bool,
+) -> bool {
+   bot_excluded(options, bot) || (!pinged && lists_excluded(options, author, channel, guild))
 }
 
 /// Whether the ignore settings hide a kept entry, checked each time one is
@@ -361,7 +404,46 @@ fn excluded(
 /// someone else's.
 fn excluded_entry(options: &Options, entry: &Entry, account: Option<u64>) -> bool {
    (options.ignore_self && (account.is_none() || entry.author == account))
-      || excluded(options, entry.author, entry.channel, entry.guild, entry.bot)
+      || excluded_deleted(
+         options,
+         entry.author,
+         entry.channel,
+         entry.guild,
+         entry.bot,
+         entry.pinged && entry.deleted_at.is_some(),
+      )
+}
+
+/// Whether `message` pings `account`, by @everyone or a mention. Until the
+/// account is known nothing counts.
+fn pings(message: &Message, account: Option<u64>) -> bool {
+   let Some(account) = account else {
+      return false;
+   };
+   let json = message.json();
+   if json
+      .get("mention_everyone")
+      .and_then(|value| value.boolean())
+      == Some(true)
+   {
+      return true;
+   }
+   json.get("mentions").is_some_and(|mentions| {
+      mentions
+         .items()
+         .iter()
+         .any(|user| user.get("id").and_then(|id| id.unsigned()) == Some(account))
+   })
+}
+
+/// Whether a message the ignore settings would skip should still be kept,
+/// because it pings you and may be a ghost ping if deleted. Ephemeral messages
+/// and bots' messages under `ignoreBots` never qualify.
+fn ghost_candidate(options: &Options, message: &Message, account: Option<u64>) -> bool {
+   let author = message.author();
+   !message.flags().contains(MessageFlags::EPHEMERAL)
+      && !bot_excluded(options, Some(author.is_some_and(|author| author.bot())))
+      && pings(message, account)
 }
 
 fn ignored(options: &Options, message: &Message) -> bool {
@@ -476,7 +558,9 @@ fn remember(message: &Message) -> bool {
       if own(&options, author, state.account) {
          return false;
       }
+      let account = state.account;
       let entry = state.slot(id);
+      entry.pinged |= pings(message, account);
       if let Some(existing) = entry.message.as_deref()
          && (existing == snapshot || edited_timestamp(existing) > edited_timestamp(&snapshot))
       {
@@ -531,7 +615,9 @@ fn save() {
          .seen
          .iter()
          .filter(|(_, entry)| {
-            has_history(entry) && last_at(entry) >= oldest_kept && !excluded_entry(&options, entry, state.account)
+            has_history(entry)
+               && last_at(entry) >= oldest_kept
+               && !excluded_entry(&options, entry, state.account)
          })
          .map(|(id, entry)| {
             SavedRow {
@@ -544,6 +630,7 @@ fn save() {
                guild:       entry.guild,
                author:      entry.author,
                bot:         entry.bot,
+               pinged:      entry.pinged,
                message:     entry.message.clone(),
             }
          })
@@ -628,11 +715,19 @@ fn bind(id: Option<u64>) {
          if !row.changes.iter().all(|change| change.at > 0) {
             continue;
          }
-         let snapshot = row.message.as_deref().and_then(sunbird::plugin::json::Value::parse);
+         let snapshot = row
+            .message
+            .as_deref()
+            .and_then(sunbird::plugin::json::Value::parse);
          let bot = row.bot.or_else(|| {
             let author = snapshot.as_ref()?.get("author")?;
             author.get("id")?.unsigned()?;
-            Some(author.get("bot").and_then(|flag| flag.boolean()).unwrap_or(false))
+            Some(
+               author
+                  .get("bot")
+                  .and_then(|flag| flag.boolean())
+                  .unwrap_or(false),
+            )
          });
          if excluded(&options, row.author, row.channel, row.guild, bot) {
             continue;
@@ -640,9 +735,15 @@ fn bind(id: Option<u64>) {
          let message = row.message.filter(|_| {
             snapshot.is_some_and(|value| {
                value.get("id").and_then(|id| id.unsigned()) == Some(row.id)
-                  && value.get("timestamp").and_then(|value| value.text()).is_some()
-                  && value.get("author").and_then(|author| author.get("id"))
-                     .and_then(|id| id.unsigned()) == row.author
+                  && value
+                     .get("timestamp")
+                     .and_then(|value| value.text())
+                     .is_some()
+                  && value
+                     .get("author")
+                     .and_then(|author| author.get("id"))
+                     .and_then(|id| id.unsigned())
+                     == row.author
                   && row.author.is_some()
             })
          });
@@ -656,6 +757,7 @@ fn bind(id: Option<u64>) {
             author: row.author,
             bot,
             message,
+            pinged: row.pinged,
          });
       }
    });
@@ -680,6 +782,15 @@ fn clock(at: u64) -> String {
 
 /// `text` with Discord's markdown and token characters escaped, for names
 /// shown as they are.
+/// The label on a deleted message's row. A ghost ping says so.
+fn deleted_label(entry: &Entry) -> &'static str {
+   if entry.pinged {
+      "Ghost ping"
+   } else {
+      "Deleted"
+   }
+}
+
 fn escape(text: &str) -> String {
    let mut out = String::with_capacity(text.len());
    for c in text.chars() {
@@ -754,20 +865,24 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    // author.
    let desktop = desktop();
    let history = STATE.with_borrow_mut(|state| {
-      // Mobile shows the saved copy, so an entry without one lets the delete through.
-      let (author, bot, channel, guild) = match state.seen.get(&id) {
+      // Mobile shows the saved copy, so an entry without one lets the delete
+      // through.
+      let (author, bot, channel, guild, pinged) = match state.seen.get(&id) {
          Some(entry) if desktop || (entry.message.is_some() && entry.author.is_some()) => {
             (
                entry.author,
                entry.bot,
                channel.or(entry.channel),
                guild.or(entry.guild),
+               entry.pinged,
             )
          },
-         None if desktop => (None, None, channel, guild),
+         None if desktop => (None, None, channel, guild, false),
          _ => return None,
       };
-      if own(&options, author, state.account) || excluded(&options, author, channel, guild, bot) {
+      if own(&options, author, state.account)
+         || excluded_deleted(&options, author, channel, guild, bot, pinged)
+      {
          return None;
       }
       let entry = state.slot(id);
@@ -838,7 +953,8 @@ fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) {
 /// What [`forget`] found for a message.
 enum Forgotten {
    Nothing,
-   /// Still on the server, so its text stays for the next edit to be logged against.
+   /// Still on the server, so its text stays for the next edit to be logged
+   /// against.
    Live,
    Deleted {
       channel: Option<u64>,
@@ -924,8 +1040,7 @@ async fn confirm_clear() {
    let picked = choose(
       Some("Clear Message Logs?".to_owned()),
       Some(
-         "Forgets every deleted message and edit history Message Logger kept, saved ones \
-          included"
+         "Forgets every deleted message and edit history Message Logger kept, saved ones included"
             .to_owned(),
       ),
       options,
@@ -947,7 +1062,12 @@ fn add_menu_row(tag: Hook, label: &str, danger: bool) -> Option<Action> {
       conditional: true,
       children:    Vec::new(),
    })
-   .inspect_err(|err| write(Level::Warn, &format!("message menu is unavailable ({err:?})")))
+   .inspect_err(|err| {
+      write(
+         Level::Warn,
+         &format!("message menu is unavailable ({err:?})"),
+      )
+   })
    .ok()
 }
 
@@ -1048,7 +1168,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.14",
+   version: "0.5.0",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -1122,7 +1242,10 @@ impl Plugin for MessageLogger {
             let Some(message) = payload.message() else {
                return Verdict::Keep;
             };
-            if !ignored(&Options::load(), &message) {
+            let options = Options::load();
+            if !ignored(&options, &message)
+               || ghost_candidate(&options, &message, STATE.with_borrow(|state| state.account))
+            {
                remember(&message);
             }
             Verdict::Keep
@@ -1154,7 +1277,13 @@ impl Plugin for MessageLogger {
             };
             // `own` already passed above.
             if old.as_ref().is_some_and(|entry| {
-               excluded(&options, entry.author, entry.channel, entry.guild, entry.bot)
+               excluded(
+                  &options,
+                  entry.author,
+                  entry.channel,
+                  entry.guild,
+                  entry.bot,
+               )
             }) {
                return Verdict::Keep;
             }
@@ -1338,7 +1467,7 @@ impl Plugin for MessageLogger {
                      color,
                      icons: Vec::new(),
                   }],
-                  tint: None,
+                  tint:   None,
                });
             }
             let guild = entry.guild;
@@ -1368,9 +1497,9 @@ impl Plugin for MessageLogger {
             Some(Rendered {
                pieces: vec![Piece {
                   text:  if HOST_MARKUP.get() {
-                     format!("Deleted · <t:{}:t>", at / 1000)
+                     format!("{} · <t:{}:t>", deleted_label(&entry), at / 1000)
                   } else {
-                     format!("Deleted · {}", clock(at))
+                     format!("{} · {}", deleted_label(&entry), clock(at))
                   },
                   color: Some(RED),
                   icons: Vec::new(),
@@ -1402,7 +1531,8 @@ impl Plugin for MessageLogger {
             let options = Options::load();
             let mut refreshed = false;
             for message in body.messages() {
-               if !ignored(&options, &message) {
+               let account = STATE.with_borrow(|state| state.account);
+               if !ignored(&options, &message) || ghost_candidate(&options, &message, account) {
                   refreshed |= remember(&message);
                }
             }
@@ -1412,7 +1542,10 @@ impl Plugin for MessageLogger {
             let page = list.items();
             if page.iter().any(|item| {
                item.get("id").and_then(|id| id.unsigned()).is_none()
-                  || item.get("content").and_then(|content| content.text()).is_none()
+                  || item
+                     .get("content")
+                     .and_then(|content| content.text())
+                     .is_none()
             }) {
                return None;
             }
@@ -1511,7 +1644,10 @@ impl Plugin for MessageLogger {
       }
       let Some(restored) = STATE
          .with_borrow(|state| {
-            let entry = state.seen.get(&id).filter(|entry| entry.deleted_at.is_some())?;
+            let entry = state
+               .seen
+               .get(&id)
+               .filter(|entry| entry.deleted_at.is_some())?;
             (!excluded_entry(&options, entry, state.account))
                .then(|| entry.message.clone())
                .flatten()
