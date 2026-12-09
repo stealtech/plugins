@@ -751,11 +751,6 @@ fn clock(at: u64) -> String {
    format!("{hour:02}:{minute:02}")
 }
 
-/// The label on a deleted message's row.
-fn deleted_label(entry: &Entry) -> &'static str {
-   if entry.pinged { "Ghost ping" } else { "Deleted" }
-}
-
 /// `text` with Discord's markdown and token characters escaped, for names
 /// shown as they are.
 fn escape(text: &str) -> String {
@@ -1457,13 +1452,9 @@ impl Plugin for MessageLogger {
             })
          },
          Hook::Deleted => {
-            let at = entry.deleted_at?;
+            entry.deleted_at?;
             Some(Rendered {
-               pieces: vec![Piece {
-                  text:  format!("{} · {}", deleted_label(&entry), clock(at)),
-                  color: Some(RED),
-                  icons: Vec::new(),
-               }],
+               pieces: Vec::new(),
                tint:   Some(RED),
             })
          },
