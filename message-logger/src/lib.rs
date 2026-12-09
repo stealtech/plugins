@@ -1,13 +1,5 @@
 //! Message Logger: keeps deleted messages, edit history and ghost pings.
-//! See README.md for credits.
-//!
-//! Credits:
-//! - Deleted and edited message logging, and the settings it uses, come from
-//!   Vencord's MessageLogger and Equicord's MessageLogger, by Vencord and
-//!   Equicord contributors. Both are GPL-3.0.
-//! - Ghost-ping detection, where a deleted message that pinged you is kept past
-//!   the author, channel and server ignore lists, follows Equicord's
-//!   MessageLoggerEnhanced, by Aria and keircn (GPL-3.0).
+//! Credits are in README.md.
 
 /// Plain text for hosts that cannot draw Discord markup themselves.
 mod markup;
@@ -222,8 +214,7 @@ struct Entry {
    #[json(default)]
    bot:         Option<bool>,
    message:     Option<String>,
-   /// Whether the message pinged you, so a delete keeps it past the author,
-   /// channel and server lists. A ghost ping.
+   /// Pinged you, so a delete keeps it past the ignore lists.
    #[json(default)]
    pinged:      bool,
 }
@@ -384,9 +375,8 @@ fn lists_excluded(
       || excluded_id(&options.ignore_guilds, guild)
 }
 
-/// Whether the ignore settings hide a deleted message. A ghost ping passes the
-/// author, channel and server lists, as in Equicord's MessageLogger, but bots
-/// are still ignored.
+/// Whether the ignore settings hide a deleted message. A ghost ping skips the
+/// author, channel and server lists, but not bots.
 fn excluded_deleted(
    options: &Options,
    author: Option<u64>,
@@ -414,8 +404,7 @@ fn excluded_entry(options: &Options, entry: &Entry, account: Option<u64>) -> boo
       )
 }
 
-/// Whether `message` pings `account`, by @everyone or a mention. Until the
-/// account is known nothing counts.
+/// Whether `message` pings `account` by mention or @everyone.
 fn pings(message: &Message, account: Option<u64>) -> bool {
    let Some(account) = account else {
       return false;
@@ -436,9 +425,7 @@ fn pings(message: &Message, account: Option<u64>) -> bool {
    })
 }
 
-/// Whether a message the ignore settings would skip should still be kept,
-/// because it pings you and may be a ghost ping if deleted. Ephemeral messages
-/// and bots' messages under `ignoreBots` never qualify.
+/// Whether an ignored message should still be kept as a possible ghost ping.
 fn ghost_candidate(options: &Options, message: &Message, account: Option<u64>) -> bool {
    let author = message.author();
    !message.flags().contains(MessageFlags::EPHEMERAL)
@@ -615,9 +602,7 @@ fn save() {
          .seen
          .iter()
          .filter(|(_, entry)| {
-            has_history(entry)
-               && last_at(entry) >= oldest_kept
-               && !excluded_entry(&options, entry, state.account)
+            has_history(entry) && last_at(entry) >= oldest_kept && !excluded_entry(&options, entry, state.account)
          })
          .map(|(id, entry)| {
             SavedRow {
@@ -715,19 +700,11 @@ fn bind(id: Option<u64>) {
          if !row.changes.iter().all(|change| change.at > 0) {
             continue;
          }
-         let snapshot = row
-            .message
-            .as_deref()
-            .and_then(sunbird::plugin::json::Value::parse);
+         let snapshot = row.message.as_deref().and_then(sunbird::plugin::json::Value::parse);
          let bot = row.bot.or_else(|| {
             let author = snapshot.as_ref()?.get("author")?;
             author.get("id")?.unsigned()?;
-            Some(
-               author
-                  .get("bot")
-                  .and_then(|flag| flag.boolean())
-                  .unwrap_or(false),
-            )
+            Some(author.get("bot").and_then(|flag| flag.boolean()).unwrap_or(false))
          });
          if excluded(&options, row.author, row.channel, row.guild, bot) {
             continue;
@@ -735,15 +712,9 @@ fn bind(id: Option<u64>) {
          let message = row.message.filter(|_| {
             snapshot.is_some_and(|value| {
                value.get("id").and_then(|id| id.unsigned()) == Some(row.id)
-                  && value
-                     .get("timestamp")
-                     .and_then(|value| value.text())
-                     .is_some()
-                  && value
-                     .get("author")
-                     .and_then(|author| author.get("id"))
-                     .and_then(|id| id.unsigned())
-                     == row.author
+                  && value.get("timestamp").and_then(|value| value.text()).is_some()
+                  && value.get("author").and_then(|author| author.get("id"))
+                     .and_then(|id| id.unsigned()) == row.author
                   && row.author.is_some()
             })
          });
@@ -780,17 +751,13 @@ fn clock(at: u64) -> String {
    format!("{hour:02}:{minute:02}")
 }
 
-/// `text` with Discord's markdown and token characters escaped, for names
-/// shown as they are.
-/// The label on a deleted message's row. A ghost ping says so.
+/// The label on a deleted message's row.
 fn deleted_label(entry: &Entry) -> &'static str {
-   if entry.pinged {
-      "Ghost ping"
-   } else {
-      "Deleted"
-   }
+   if entry.pinged { "Ghost ping" } else { "Deleted" }
 }
 
+/// `text` with Discord's markdown and token characters escaped, for names
+/// shown as they are.
 fn escape(text: &str) -> String {
    let mut out = String::with_capacity(text.len());
    for c in text.chars() {
@@ -865,8 +832,7 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    // author.
    let desktop = desktop();
    let history = STATE.with_borrow_mut(|state| {
-      // Mobile shows the saved copy, so an entry without one lets the delete
-      // through.
+      // Mobile shows the saved copy, so an entry without one lets the delete through.
       let (author, bot, channel, guild, pinged) = match state.seen.get(&id) {
          Some(entry) if desktop || (entry.message.is_some() && entry.author.is_some()) => {
             (
@@ -953,8 +919,7 @@ fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) {
 /// What [`forget`] found for a message.
 enum Forgotten {
    Nothing,
-   /// Still on the server, so its text stays for the next edit to be logged
-   /// against.
+   /// Still on the server, so its text stays for the next edit to be logged against.
    Live,
    Deleted {
       channel: Option<u64>,
@@ -1040,7 +1005,8 @@ async fn confirm_clear() {
    let picked = choose(
       Some("Clear Message Logs?".to_owned()),
       Some(
-         "Forgets every deleted message and edit history Message Logger kept, saved ones included"
+         "Forgets every deleted message and edit history Message Logger kept, saved ones \
+          included"
             .to_owned(),
       ),
       options,
@@ -1062,12 +1028,7 @@ fn add_menu_row(tag: Hook, label: &str, danger: bool) -> Option<Action> {
       conditional: true,
       children:    Vec::new(),
    })
-   .inspect_err(|err| {
-      write(
-         Level::Warn,
-         &format!("message menu is unavailable ({err:?})"),
-      )
-   })
+   .inspect_err(|err| write(Level::Warn, &format!("message menu is unavailable ({err:?})")))
    .ok()
 }
 
@@ -1167,7 +1128,7 @@ struct MessageLogger;
 
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
-   description: "Keeps deleted messages and edit history",
+   description: "Keeps deleted messages, edit history and ghost pings",
    version: "0.5.0",
    author: "amaanq",
    tags: Hook,
@@ -1496,11 +1457,7 @@ impl Plugin for MessageLogger {
             let at = entry.deleted_at?;
             Some(Rendered {
                pieces: vec![Piece {
-                  text:  if HOST_MARKUP.get() {
-                     format!("{} · <t:{}:t>", deleted_label(&entry), at / 1000)
-                  } else {
-                     format!("{} · {}", deleted_label(&entry), clock(at))
-                  },
+                  text:  format!("{} · {}", deleted_label(&entry), clock(at)),
                   color: Some(RED),
                   icons: Vec::new(),
                }],
