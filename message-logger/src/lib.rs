@@ -1156,7 +1156,10 @@ impl Plugin for MessageLogger {
       let (history, deleted) = match decorate(Hook::History.into(), MARKUP, 1) {
          Ok(history) => {
             HOST_MARKUP.set(true);
-            (history, decorate(Hook::Deleted.into(), MARKUP, 1)?)
+            (
+               history,
+               decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?,
+            )
          },
          Err(_) => {
             HOST_MARKUP.set(false);
